@@ -202,27 +202,12 @@ def dump (bytes : ByteArray) : Except String ByteArray := do
     ++ u64 g.minLamportsPerSignature ++ u64 g.maxLamportsPerSignature ++ u64 g.burnPercent
     ++ b.blockhashQueue.foldl (fun acc (h, lps) => acc ++ h ++ u64 lps) (u64 b.blockhashQueue.size)
 
-/-- A block fixture as one bank's account changes, for proofs of the bank
-hash: every account the block changed, before and after, with the lattice
-hash and bank hash on both sides.  Refused unless the model's bank hash is
-the one the fixture expects.  Little endian:
-
-    "SBNK"  u32 1  u64 slot  u64 parent slot  u64 hard forks crossed
-    parent bank hash (32)  blockhash (32)  bank hash (32)  u64 signature count
-    parent lattice hash (2048)  lattice hash (2048)
-    u64 changes;  per change: address (32), the account before, the account after
-    an account: u8 0 when it does not exist, else
-                u8 1  u64 lamports  owner (32)  u8 executable  u64 length  data
-
-The candidates are the addresses `dump` exports; an account that holds no
-lamports does not exist. -/
-def bankChange (bytes : ByteArray) : Except String ByteArray := do
-  let (input, out) ← fixture bytes
-  let capture ← BlockCapture.decode input
-  let setup ← capture.fixtureSetup
-  let r ← (runFixtureCtx input out).mapError (Sum.elim id blockError)
-  if r.o.bankHash != out.bytes 3 then throw "the model's bank hash is not the fixture's"
-  let pre := setup.bank
+/-- The `SBNK` record of a replayed block (layout at `bankChange`): every
+candidate address whose account the block changed, before (`pre`) and after.
+The candidates are the context's accounts, the sysvars a block always writes,
+the incinerator, the leaders' identities, collectors and vote accounts, and
+every account a transaction loaded. -/
+def encodeBankChange (pre : SlotBank) (poh : ByteArray) (r : Run) : ByteArray := Id.run do
   let post := r.o.bank
   let live (a : Option Account) : Option Account := a.filter (·.lamports != 0)
   let side : Option Account → ByteArray
@@ -254,8 +239,30 @@ def bankChange (bytes : ByteArray) : Except String ByteArray := do
   let crossed := (post.hardForks.foldl (init := 0) fun n (s, c) =>
     if post.parentSlot < s && s ≤ post.slot then n + c else n) % 2 ^ 64
   return "SBNK".toUTF8 ++ Bytes.le 4 1 ++ Bytes.le 8 post.slot ++ Bytes.le 8 post.parentSlot
-    ++ Bytes.le 8 crossed ++ post.parentBankHash ++ setup.poh ++ r.o.bankHash
+    ++ Bytes.le 8 crossed ++ post.parentBankHash ++ poh ++ r.o.bankHash
     ++ Bytes.le 8 post.signatureCount ++ pre.lthash ++ post.lthash ++ Bytes.le 8 n ++ body
+
+/-- A block fixture as one bank's account changes, for proofs of the bank
+hash: every account the block changed, before and after, with the lattice
+hash and bank hash on both sides.  Refused unless the model's bank hash is
+the one the fixture expects.  Little endian:
+
+    "SBNK"  u32 1  u64 slot  u64 parent slot  u64 hard forks crossed
+    parent bank hash (32)  blockhash (32)  bank hash (32)  u64 signature count
+    parent lattice hash (2048)  lattice hash (2048)
+    u64 changes;  per change: address (32), the account before, the account after
+    an account: u8 0 when it does not exist, else
+                u8 1  u64 lamports  owner (32)  u8 executable  u64 length  data
+
+The candidates are the addresses `dump` exports; an account that holds no
+lamports does not exist. -/
+def bankChange (bytes : ByteArray) : Except String ByteArray := do
+  let (input, out) ← fixture bytes
+  let capture ← BlockCapture.decode input
+  let setup ← capture.fixtureSetup
+  let r ← (runFixtureCtx input out).mapError (Sum.elim id blockError)
+  if r.o.bankHash != out.bytes 3 then throw "the model's bank hash is not the fixture's"
+  return encodeBankChange setup.bank setup.poh r
 
 /-- Two runtime fixtures in a row: `first` is a block fixture
 and `second` the fixture `gen_chain.py` built on the model's state after

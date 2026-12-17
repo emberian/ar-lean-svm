@@ -22,10 +22,11 @@ This command builds everything, checks import layering and the no-`sorry` rule, 
 
 The fixture suites need a checkout of `firedancer-io/test-vectors` at the commit in Firedancer's `contrib/test/test-vectors-commit-sha.txt`. `blockdump` exports post-states from block fixtures in `<src>` to `<dst>` for `gen_chain.py`.
 
-The mainnet and bench subcommands replay blocks dumped by Firedancer: `block-<slot>.blockctx`, `block-<slot>.footer` and the signed packets in `block-<slot>.wire` (see [bench/README.md](bench/README.md)):
+The mainnet and bench subcommands replay blocks dumped by Firedancer: `block-<slot>.blockctx`, `block-<slot>.footer` and the signed packets in `block-<slot>.wire` (see [bench/README.md](bench/README.md)). A block can also be captured without Firedancer, from a snapshot of its parent slot and the block's shreds (`solcap` in dregg-winter-workshop `consensus/solcap`); its `.footer` is a `SOLCAP01` sidecar (`Svm/Harness/MainnetBlock.lean`) holding the bank hash from the block footer. `mainnet-bankchange` and the optional `<bank-dir>` of `mainnet-chain` write each block whose replay matches as one bank's account changes (`SBNK`, `BlockTest.encodeBankChange`):
 
     svm-test mainnet [--execution-only] [--dup] <dump-dir | blockctx>
-    svm-test mainnet-chain <dump-dir>
+    svm-test mainnet-chain <dump-dir> [<bank-dir>]
+    svm-test mainnet-bankchange <blockctx> <bank-dir>
     svm-test mainnet-trace <blockctx> <footer> <txn-fixture-dir>
     svm-test bench         <blockctx> <footer>
 

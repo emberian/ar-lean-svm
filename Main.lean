@@ -23,7 +23,8 @@ def usage : String :=
    "       svm-test wire <packet>\n" ++
    "       svm-test recover-wire <blockctx> <new-wire-file>\n" ++
    "       svm-test mainnet [--execution-only | --dup] <dump-dir | block.blockctx>\n" ++
-   "       svm-test mainnet-chain <dump-dir>"
+   "       svm-test mainnet-chain <dump-dir> [<bank-dir>]\n" ++
+   "       svm-test mainnet-bankchange <block.blockctx> <bank-dir>"
 
 def runVmDiff (cases expected : System.FilePath) : IO UInt32 := do
   let (n, errs) ← VmDiff.runFiles cases expected
@@ -160,7 +161,20 @@ def main (args : List String) : IO UInt32 := do
     IO.println s!"recovered signature-checked packets to {dst}"
     return 0
   | "mainnet" :: rest => runMainnet rest
-  | ["mainnet-chain", dir] => do
+  | ["mainnet-bankchange", ctxPath, dst] => do
+    -- A captured block whose replay reproduces its bank hash, as one bank's
+    -- account changes (`<dst>/block-<slot>.bank`).
+    let ctx : System.FilePath := ctxPath
+    match MainnetBlock.bankChange (← IO.FS.readBinFile ctx) (← IO.FS.readBinFile (ctx.withExtension "footer"))
+        (← readWire ctx) with
+    | .error e => IO.eprintln s!"FAIL {ctxPath}: {e}"; return 1
+    | .ok d =>
+      IO.FS.createDirAll dst
+      let out := System.FilePath.mk dst / (dropEnd (ctx.fileName.getD "block") ".blockctx".length ++ ".bank")
+      IO.FS.writeBinFile out d
+      IO.println s!"wrote {out}"
+      return 0
+  | "mainnet-chain" :: dir :: bankDir => do
     -- Consecutive dumped blocks, each on the model's own state after the
     -- previous one.
     let names := (← System.FilePath.readDir dir).map (·.fileName) |>.filter (·.endsWith ".blockctx")
@@ -178,7 +192,11 @@ def main (args : List String) : IO UInt32 := do
         done := done + 1
         chain := some st.chain
         history := some next
-        if st.errs.isEmpty then IO.println s!"ok {n} (overlap {st.overlap} accounts, known {st.chain.known.size})"
+        if st.errs.isEmpty then
+          IO.println s!"ok {n} (overlap {st.overlap} accounts, known {st.chain.known.size})"
+          if let [dst] := bankDir then
+            IO.FS.createDirAll dst
+            IO.FS.writeBinFile (System.FilePath.mk dst / (dropEnd n ".blockctx".length ++ ".bank")) st.change
         else
           failed := failed + 1
           IO.eprintln s!"FAIL {n} ({st.diverged} of {st.overlap} overlapping accounts differ):"
