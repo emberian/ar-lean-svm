@@ -72,6 +72,7 @@ def kStoreBytes := 59
 def kCopyBytes := 60
 def kCopyDepBytes := 61
 def kJccEq := 62
+def kShape := 63
 
 def classNames : Array String :=
   #["addsub", "andor", "xor", "mov", "shift_imm", "shift_reg", "mul", "div", "neg", "const",
@@ -527,11 +528,75 @@ def programPrefix (p : Program) (mem : Memory) : UInt64 := Id.run do
     return h ||| 0xff00000000000000
   return x
 
-def Obs.start (s : VmState) : Obs :=
-  { regs := 0, frames := []
-    sh := ⟨Bytes.zeros s.mem.stack.size, Bytes.zeros s.mem.heap.size,
-           s.mem.input.map fun r => Bytes.zeros r.data.size⟩
-    cnt := Array.replicate nCounters 0, cur := {}, segs := {}, sys := {}, steps := 0 }
+/-- The byte at an offset of the input's address space. -/
+def vget (input : Array InputRegion) (o : Nat) : Option UInt8 := do
+  let r ← input.find? fun r => r.vaddrOffset ≤ o && o < r.vaddrOffset + r.data.size
+  pure (r.data.get! (o - r.vaddrOffset))
+
+def vget64 (input : Array InputRegion) (o : Nat) : Option Nat := do
+  let mut x := 0
+  for i in [0:8] do
+    let v ← vget input (o + 7 - i)
+    x := x * 256 + v.toNat
+  pure x
+
+def vend (input : Array InputRegion) : Nat :=
+  input.foldl (fun m r => max m (r.vaddrOffset + r.data.size)) 0
+
+/-- The byte ranges that fix the shape of an input in the aligned layout:
+the account count, each record's marker and flags, each data length, and the
+instruction length. `none` when the input does not parse as that layout. -/
+def shapeAligned (input : Array InputRegion) : Option (Array (Nat × Nat)) := do
+  let n ← vget64 input 0
+  if n > 256 then failure
+  let mut o := 8
+  let mut out : Array (Nat × Nat) := #[(0, 8)]
+  for _ in [0:n] do
+    let m ← vget input o
+    out := out.push (o, 8)
+    if m == 0xff then
+      let len ← vget64 input (o + 80)
+      if len > accSzMax then failure
+      out := out.push (o + 80, 8)
+      o := (o + 88 + len + 10240 + 7) / 8 * 8 + 8
+    else o := o + 8
+  let ixLen ← vget64 input o
+  out := out.push (o, 8)
+  if o + 8 + ixLen + 32 == vend input then pure out else failure
+
+/-- The same for the unaligned layout of the deprecated loader. -/
+def shapeUnaligned (input : Array InputRegion) : Option (Array (Nat × Nat)) := do
+  let n ← vget64 input 0
+  if n > 256 then failure
+  let mut o := 8
+  let mut out : Array (Nat × Nat) := #[(0, 8)]
+  for _ in [0:n] do
+    let m ← vget input o
+    if m == 0xff then
+      let len ← vget64 input (o + 43)
+      if len > accSzMax then failure
+      out := (out.push (o, 3)).push (o + 43, 8) |>.push (o + 51 + len + 32, 1)
+      o := o + 51 + len + 32 + 1 + 8
+    else
+      out := out.push (o, 1)
+      o := o + 1
+  let ixLen ← vget64 input o
+  out := out.push (o, 8)
+  if o + 8 + ixLen + 32 == vend input then pure out else failure
+
+/-- The shadow at the start of a run: every input byte depends on the input
+except the bytes that fix the layout, when the layout is recognised. -/
+def Obs.start (cfg : MemCfg) (s : VmState) : Obs :=
+  let sh : Shadow := ⟨Bytes.zeros s.mem.stack.size, Bytes.zeros s.mem.heap.size,
+    s.mem.input.map fun r => Bytes.zeros r.data.size⟩
+  let cnt := Array.replicate nCounters 0
+  let (sh, cnt) :=
+    match (shapeAligned s.mem.input).orElse fun _ => shapeUnaligned s.mem.input with
+    | none => (sh, cnt)
+    | some ranges =>
+      (ranges.foldl (fun sh (o, n) => sh.setVaddr cfg s.mem (inputRegionStart + o.toUInt64) n false) sh,
+        bump cnt kShape)
+  { regs := 0, frames := [], sh, cnt, cur := {}, segs := {}, sys := {}, steps := 0 }
 
 /-- Enter a run: the depth it runs at, or `none` when statistics are off. -/
 @[never_extract, noinline] unsafe def enter (s : VmState) : Option Nat :=

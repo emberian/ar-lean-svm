@@ -247,7 +247,7 @@ unsafe def runPreparedFuelObserved {σ : Type} (p : Program) (d : Decoded p) (h 
           match status with
           | .ok () => go fuel vm env' o fp
           | .error e => TraceStats.leave prog depth 2 o fp ⟨.error e, vm, env'⟩
-    go fuel s env (TraceStats.Obs.start s) {}
+    go fuel s env (TraceStats.Obs.start p.memCfg s) {}
 
 /-- The loop the executable runs: `runPreparedFuelCore`, observed while
 `Svm.TraceStats.state` is on. -/
