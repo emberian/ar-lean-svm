@@ -202,30 +202,37 @@ def dump (bytes : ByteArray) : Except String ByteArray := do
     ++ u64 g.minLamportsPerSignature ++ u64 g.maxLamportsPerSignature ++ u64 g.burnPercent
     ++ b.blockhashQueue.foldl (fun acc (h, lps) => acc ++ h ++ u64 lps) (u64 b.blockhashQueue.size)
 
-/-- The `SBNK` record of a replayed block (layout at `bankChange`): every
-candidate address whose account the block changed, before (`pre`) and after.
-The candidates are the context's accounts, the sysvars a block always writes,
-the incinerator, the leaders' identities, collectors and vote accounts, and
-every account a transaction loaded. -/
-def encodeBankChange (pre : SlotBank) (poh : ByteArray) (r : Run) : ByteArray := Id.run do
+/-- The inner hash of the bank `b` builds on: its bank hash is the hash of
+this and the lattice hash `b` starts from (`SlotBank.bankHash`). The parent's
+own parent bank hash is the newest entry of the slot hashes sysvar `b` starts
+with, its signature count is `b.parentSignatureCount` and its blockhash the
+newest of `b`'s queue. Refused unless it opens `b.parentBankHash`, as when the
+parent crossed a hard fork. -/
+def parentInner (b : SlotBank) : Except String ByteArray := do
+  let some hashes := (b.account Pubkey.sysvarSlotHashes).bind (SlotHashesSysvar.decode ·.data)
+    | throw "the parent bank has no slot hashes sysvar"
+  let some (_, grand) := hashes.entries[0]? | throw "the parent bank's slot hashes are empty"
+  let some (last, _) := b.blockhashQueue.back? | throw "the parent bank's blockhash queue is empty"
+  let inner := Crypto.Sha256.hash (grand ++ Bytes.le 8 b.parentSignatureCount ++ last)
+  unless Crypto.Sha256.hash (inner ++ b.lthash) == b.parentBankHash do
+    throw "the parent's slot hash, signature count and blockhash do not open its bank hash"
+  return inner
+
+/-- The `SBNK` record of a replayed block (layout at `bankChange`) that ran
+on `pre`: every address the block wrote (`post.changes`, which starts empty in
+`pre`) whose live account differs between `pre` and `post`. Every write goes
+through `SlotBank.put`, which moves the lattice hash by the written account's
+image minus the one it replaces, so these changes take `pre.lthash` to
+`post.lthash` exactly. -/
+def encodeBankChange (pre : SlotBank) (poh : ByteArray) (r : Run) : Except String ByteArray := do
   let post := r.o.bank
+  let inner ← parentInner pre
   let live (a : Option Account) : Option Account := a.filter (·.lamports != 0)
   let side : Option Account → ByteArray
     | none => ByteArray.mk #[0]
     | some a => ByteArray.mk #[1] ++ Bytes.le 8 a.lamports ++ a.owner.bytes
         ++ ByteArray.mk #[if a.executable then 1 else 0] ++ Bytes.le 8 a.data.size ++ a.data
-  let candidates := r.keys
-    ++ #[Pubkey.sysvarClock, Pubkey.sysvarSlotHashes, Pubkey.sysvarSlotHistory,
-      Pubkey.sysvarRecentBlockhashes, Pubkey.sysvarLastRestartSlot, Pubkey.incinerator]
-    ++ r.leaderStakes.map (·.node) ++ r.leaderStakes.map (·.blockRevenueCollector)
-    ++ r.leaderStakes.map (·.vote)
-    ++ r.o.results.foldl (fun (acc : Array Pubkey) (x : TxnOutcome) => acc ++ x.keys) #[]
-  let mut seen : Std.HashSet ByteArray := {}
-  let mut body := ByteArray.empty
-  let mut n := 0
-  for k in candidates do
-    if seen.contains k.bytes then continue
-    seen := seen.insert k.bytes
+  let (body, n) := post.changes.foldl (init := (ByteArray.empty, 0)) fun (body, n) k _ =>
     let a := live (pre.account k)
     let b := live (post.account k)
     let same := match a, b with
@@ -233,36 +240,36 @@ def encodeBankChange (pre : SlotBank) (poh : ByteArray) (r : Run) : ByteArray :=
       | some x, some y => x.lamports == y.lamports && x.data == y.data && x.owner.bytes == y.owner.bytes
           && x.executable == y.executable
       | _, _ => false
-    unless same do
-      body := body ++ k.bytes ++ side a ++ side b
-      n := n + 1
+    if same then (body, n) else (body ++ k.bytes ++ side a ++ side b, n + 1)
   let crossed := (post.hardForks.foldl (init := 0) fun n (s, c) =>
     if post.parentSlot < s && s ≤ post.slot then n + c else n) % 2 ^ 64
-  return "SBNK".toUTF8 ++ Bytes.le 4 1 ++ Bytes.le 8 post.slot ++ Bytes.le 8 post.parentSlot
-    ++ Bytes.le 8 crossed ++ post.parentBankHash ++ poh ++ r.o.bankHash
+  return "SBNK".toUTF8 ++ Bytes.le 4 2 ++ Bytes.le 8 post.slot ++ Bytes.le 8 post.parentSlot
+    ++ Bytes.le 8 crossed ++ post.parentBankHash ++ inner ++ poh ++ r.o.bankHash
     ++ Bytes.le 8 post.signatureCount ++ pre.lthash ++ post.lthash ++ Bytes.le 8 n ++ body
 
 /-- A block fixture as one bank's account changes, for proofs of the bank
 hash: every account the block changed, before and after, with the lattice
-hash and bank hash on both sides.  Refused unless the model's bank hash is
-the one the fixture expects.  Little endian:
+hash and bank hash on both sides, and the parent's inner hash, which with the
+parent lattice hash opens the parent bank hash.  Refused unless the model's
+bank hash is the one the fixture expects.  Little endian:
 
-    "SBNK"  u32 1  u64 slot  u64 parent slot  u64 hard forks crossed
-    parent bank hash (32)  blockhash (32)  bank hash (32)  u64 signature count
-    parent lattice hash (2048)  lattice hash (2048)
+    "SBNK"  u32 2  u64 slot  u64 parent slot  u64 hard forks crossed
+    parent bank hash (32)  parent inner hash (32)  blockhash (32)  bank hash (32)
+    u64 signature count  parent lattice hash (2048)  lattice hash (2048)
     u64 changes;  per change: address (32), the account before, the account after
     an account: u8 0 when it does not exist, else
                 u8 1  u64 lamports  owner (32)  u8 executable  u64 length  data
 
-The candidates are the addresses `dump` exports; an account that holds no
-lamports does not exist. -/
+The parent inner hash is `sha256(parent's parent bank hash ‖ LE64 parent's
+signature count ‖ parent's blockhash)`; an account that holds no lamports
+does not exist. -/
 def bankChange (bytes : ByteArray) : Except String ByteArray := do
   let (input, out) ← fixture bytes
   let capture ← BlockCapture.decode input
   let setup ← capture.fixtureSetup
   let r ← (runFixtureCtx input out).mapError (Sum.elim id blockError)
   if r.o.bankHash != out.bytes 3 then throw "the model's bank hash is not the fixture's"
-  return encodeBankChange setup.bank setup.poh r
+  encodeBankChange setup.bank setup.poh r
 
 /-- Two runtime fixtures in a row: `first` is a block fixture
 and `second` the fixture `gen_chain.py` built on the model's state after

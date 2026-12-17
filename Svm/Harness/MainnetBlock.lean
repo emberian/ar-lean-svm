@@ -358,7 +358,7 @@ def bankChange (ctx side wire : ByteArray) : Except String ByteArray := do
     if r.o.bank.lthash ≠ lt then throw "the model's lattice hash is not the expected one"
   if let some cap := s.capitalization then
     if r.o.bank.capitalization ≠ cap then throw "the model's capitalization is not the expected one"
-  return BlockTest.encodeBankChange setup.bank setup.poh r
+  BlockTest.encodeBankChange setup.bank setup.poh r
 
 def checkExecutionOnly (ctx side : ByteArray) (post : Option ByteArray := none) :=
   checkUsing (fun s input => do
@@ -513,8 +513,10 @@ private def Pending.finish (p : Pending) (o : BlockOutcome) : Except String Chai
   let known := setup.captured.keys.foldl remember known
   let known := r.o.results.foldl (fun t o => o.keys.foldl remember t) known
   let known := r.o.bank.changes.foldl (fun t k _ => remember t k) known
-  return ⟨⟨r.o.bank, r.o.bankHash, epochSource, known⟩, errs, overlap, diverged,
-    BlockTest.encodeBankChange pre setup.poh r⟩
+  let change ← match BlockTest.encodeBankChange pre setup.poh r with
+    | .ok change => pure change
+    | .error e => do errs := errs.push s!"bank change export: {e}"; pure .empty
+  return ⟨⟨r.o.bank, r.o.bankHash, epochSource, known⟩, errs, overlap, diverged, change⟩
 
 /-- Run one step with only this slot's candidates, starting from the carried bank. -/
 def chainStep (prev : Option Chain) (ctx side wire : ByteArray) : Except String ChainStep := do
