@@ -212,10 +212,41 @@ theorem runPreparedFuelCore_eq {σ} (p : Program) (d : Decoded p) (h : SyscallHa
     simp only [ih]
     cases stepPrepared p (fun pc => d.words.get[pc]?) s <;> first | rfl | (split <;> simp_all)
 
+/-- The loop of `runPreparedFuelCore` that keeps a dump of run `id` in
+`Svm.TraceStats.dumpRef`: each syscall with the memory its handler changed, and
+the exit. It returns what the plain loop returns. -/
+unsafe def runPreparedFuelDumped {σ : Type} (p : Program) (d : Decoded p) (h : SyscallHandler σ)
+    (id : Nat) (fuel : Nat) (s : VmState) (env : σ) : Outcome σ :=
+  let rec go (fuel steps : Nat) (s : VmState) (env : σ) : Outcome σ :=
+    match fuel with
+    | 0 =>
+      let s := { s with cu := 0 }
+      TraceStats.dumpLeave id 3 steps s (.fault .exceededMaxInstructions s env)
+    | fuel + 1 =>
+      match stepPrepared p (fun pc => d.words.get[pc]?) s with
+      | .next s' => go fuel (steps + 1) s' env
+      | .exit s' => TraceStats.dumpLeave id 0 (steps + 1) s' (.exit s' env)
+      | .fault f s' => TraceStats.dumpLeave id 1 (steps + 1) s' (.fault f s' env)
+      | .syscall key s' =>
+        let cu := s'.cu
+        let ⟨status, s'', env'⟩ := h key s' env
+        let vm := { s'' with cu := min s''.cu cu }
+        match status with
+        | .ok () =>
+          let vm := TraceStats.dumpSyscall id key s' vm 0
+          go fuel (steps + 1) vm env'
+        | .error e =>
+          let vm := TraceStats.dumpSyscall id key s' vm 1
+          TraceStats.dumpLeave id 2 (steps + 1) vm ⟨.error e, vm, env'⟩
+  go fuel 0 s env
+
 /-- The loop of `runPreparedFuelCore` that also keeps the statistics of
 `Svm.TraceStats` for the run. It returns what the plain loop returns. -/
 unsafe def runPreparedFuelObserved {σ : Type} (p : Program) (d : Decoded p) (h : SyscallHandler σ)
     (fuel : Nat) (s : VmState) (env : σ) : Outcome σ :=
+  match TraceStats.dumpEnter p s with
+  | some id => runPreparedFuelDumped p d h id fuel s env
+  | none =>
   match TraceStats.enter s with
   | none => runPreparedFuelCore p d h fuel s env
   | some depth =>

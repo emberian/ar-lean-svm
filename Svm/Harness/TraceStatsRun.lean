@@ -104,4 +104,161 @@ def run (ctx side wire : ByteArray) (out : System.FilePath) : IO Unit := do
   let st ← state.get
   IO.println s!"slot {s.slot}: {setup.txns.size} transactions, {st.runs.size} runs, {st.segs.size} segments, bank hash {if hashOk then "matches" else "DIFFERS"}"
 
+
+/-! ## `svm-test dump-tx`
+
+`svm-test dump-tx <block.blockctx> <tx index> <out-dir>` replays the block up
+to and including the transaction, dumping every run of the interpreter that
+transaction makes into `run-<i>.bin` (in the order the runs were entered) and
+listing them in `runs.tsv`.
+
+A run file is a sequence of little-endian `u64` fields and byte strings (a
+`u64` length, then the bytes), in this order:
+
+* `SVMRUN01` (eight bytes); run index, depth, parent run and the index of the
+  parent's syscall that invoked it (both `2^64 - 1` for a top-level run),
+  transaction index;
+* the program: sBPF version, entry pc, text offset, hash of the text words,
+  number of text words, the ELF as the loader takes it (empty when the block's
+  program cache holds no program with that text);
+* the entry machine: 16 registers, compute units, heap size, stack size, the
+  input regions (count; each: address offset, reserved size, writable 0/1,
+  host base, bytes);
+* the syscalls (count; each: key, pc, r1 to r5, units before and after, r0
+  after, status 0 returned / 1 error, callee run or `2^64 - 1`, the changed
+  ranges of VM memory (count; each: virtual address, new bytes), the input
+  region sizes after (count; each size));
+* the exit: status (0 exit, 1 fault, 2 syscall error, 3 out of fuel), steps,
+  r0, compute units left, the writable input regions as they ended (count;
+  each: region index, bytes).
+-/
+
+def none64 : Nat := 2 ^ 64 - 1
+
+def putU64 (b : ByteArray) (x : Nat) : ByteArray := Id.run do
+  let mut b := b
+  for i in [0:8] do
+    b := b.push ((x >>> (8 * i)) % 256).toUInt8
+  return b
+
+def putBytes (b d : ByteArray) : ByteArray := (putU64 b d.size).append d
+
+/-- ELF bytes of every program in the block's cache, by the hash of its text. -/
+def elfByText (cache : Exec.ProgramCache) : Std.HashMap UInt64 ByteArray := Id.run do
+  let mut out : Std.HashMap UInt64 ByteArray := {}
+  for (_, entries) in cache.buckets.toList do
+    for e in entries do
+      match e.image.get with
+      | none => pure ()
+      | some image =>
+        let a := e.source
+        let elf :=
+          if a.owner == Pubkey.bpfLoaderUpgradeable then a.data.extract programdataMetadataSize a.data.size
+          else a.data
+        out := out.insert (textHash image.ready.program) elf
+  return out
+
+def encodeRun (tx id : Nat) (r : DumpRun) (callees : Std.HashMap (Nat × Nat) Nat)
+    (elf : ByteArray) : ByteArray := Id.run do
+  let mut b := "SVMRUN01".toUTF8
+  b := putU64 b id
+  b := putU64 b r.depth
+  let (pr, ps) := r.parent.getD (none64, none64)
+  b := putU64 (putU64 b pr) ps
+  b := putU64 b tx
+  for x in [r.version, r.entryPc, r.textOff, r.textHash.toNat, r.textWords] do
+    b := putU64 b x
+  b := putBytes b elf
+  b := putU64 b r.regs.size
+  for x in r.regs do b := putU64 b x.toNat
+  for x in [r.cu, r.heapSize, r.stackSize, r.input.size] do
+    b := putU64 b x
+  for g in r.input do
+    b := putU64 (putU64 (putU64 (putU64 b g.vaddrOffset) g.addressSpaceReserved)
+      (if g.writable then 1 else 0)) g.hostBase
+    b := putBytes b g.data
+  b := putU64 b r.sys.size
+  for h : j in [0:r.sys.size] do
+    let e := r.sys[j]
+    b := putU64 (putU64 b e.key.toNat) e.pc
+    for x in e.args do b := putU64 b x.toNat
+    for x in [e.cuBefore, e.cuAfter, e.r0.toNat, e.status, (callees.get? (id, j)).getD none64,
+        e.changes.size] do
+      b := putU64 b x
+    for (va, bytes) in e.changes do
+      b := putBytes (putU64 b va.toNat) bytes
+    b := putU64 b e.regionSizes.size
+    for x in e.regionSizes do b := putU64 b x
+  for x in [r.status.getD 4, r.steps, r.r0.toNat, r.cuLeft] do
+    b := putU64 b x
+  let w := (r.final.zipIdx).filter fun (g, _) => g.writable
+  b := putU64 b w.size
+  for (g, i) in w do
+    b := putBytes (putU64 b i) g.data
+  return b
+
+def nameOf (key : UInt32) : String :=
+  (syscallNames.find? fun n => symbolKey n == key).getD (hex key.toNat 8)
+
+/-- Write the dump of transaction `tx`'s runs to `out`. -/
+def writeDump (out : System.FilePath) (tx : Nat) (cache : Exec.ProgramCache) : IO Unit := do
+  IO.FS.createDirAll out
+  let st ← dumpRef.get
+  let elfs := elfByText cache
+  let mut callees : Std.HashMap (Nat × Nat) Nat := {}
+  for h : q in [0:st.runs.size] do
+    if let some (p, j) := st.runs[q].parent then callees := callees.insert (p, j) q
+  let mut rows := #[tab ["run", "depth", "parent", "parent_sys", "steps", "status", "cu", "cu_left",
+    "regions", "text_hash", "elf_bytes", "syscalls"]]
+  for h : id in [0:st.runs.size] do
+    let r := st.runs[id]
+    let elf := (elfs.get? r.textHash).getD ByteArray.empty
+    IO.FS.writeBinFile (out / s!"run-{id}.bin") (encodeRun tx id r callees elf)
+    let (pr, ps) := match r.parent with
+      | some (p, j) => (toString p, toString j)
+      | none => ("-", "-")
+    let sys := r.sys.foldl (init := (#[] : Array (UInt32 × Nat))) fun acc e =>
+      match acc.findIdx? (·.1 == e.key) with
+      | some i => acc.modify i fun (k, c) => (k, c + 1)
+      | none => acc.push (e.key, 1)
+    rows := rows.push <| tab
+      [toString id, toString r.depth, pr, ps, toString r.steps, toString (r.status.getD 4),
+       toString r.cu, toString r.cuLeft, toString r.input.size, hex r.textHash.toNat 16,
+       toString elf.size, ",".intercalate (sys.toList.map fun (k, c) => s!"{nameOf k}:{c}")]
+  IO.FS.writeFile (out / "runs.tsv") ("\n".intercalate rows.toList ++ "\n")
+
+/-- Replay the block up to transaction `target`, dumping that one's runs. -/
+def dumpTx (ctx side wire : ByteArray) (target : Nat) (out : System.FilePath) : IO Unit := do
+  let some input := Pb.decode ctx | throw (IO.userError "undecodable block context")
+  let some msgs := input.subs 1 | throw (IO.userError "bad transactions")
+  let txns ← IO.ofExcept (SignedDump.admit wire msgs)
+  let parsed : Except String (BlockSetup × MainnetBlock.Side) := do
+    let s ← MainnetBlock.parseSide side
+    let capture ← BlockCapture.decode input
+    let setup ← MainnetBlock.withBls s (capture.withTxns (← capture.replayBank) txns)
+    pure (setup, s)
+  let (setup, _) ← IO.ofExcept parsed
+  if target ≥ setup.txns.size then
+    throw (IO.userError s!"the block has {setup.txns.size} transactions")
+  let prepared := setup.bank.prepareBlock.map fun b => (b, setup.programs.forFeatures b.features)
+  let (prepared, cache) ← IO.ofExcept (prepared.mapError BlockTest.blockError)
+  let mut b := prepared
+  let mut sysvars := Exec.SysvarMemo.empty
+  let mut i := 0
+  for tx in setup.txns, sig in setup.sigs do
+    if i > target then break
+    let k := i
+    if k == target then dumpRef.set { on := true }
+    sysvars := sysvars.refresh b
+    let bank := Exec.bankWith b sysvars.cache
+    let r ← IO.lazyPure fun _ => Exec.executeTxn cache bank tx
+    dumpRef.modify fun st => { st with on := false }
+    let r ← IO.ofExcept (r.mapError fun g => BlockTest.blockError (.gap g))
+    b := ← IO.ofExcept ((b.commit tx r).mapError (BlockTest.blockError ∘ Halt.failed))
+    if k == target then
+      writeDump out k cache
+      let st ← dumpRef.get
+      IO.println s!"tx {k} ({Bench.hexPrefix sig}): {Bench.stageName r.stage}, ok {r.error.isNone}, {r.unitLimit - r.computeUnitsLeft} units, {st.runs.size} runs dumped to {out}"
+    i := i + 1
+
 end Svm.Harness.TraceStatsRun

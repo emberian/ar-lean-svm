@@ -163,6 +163,11 @@ def command (args : List String) : IO UInt32 := do
     let ctx : System.FilePath := ctxPath
     TraceStatsRun.run (← IO.FS.readBinFile ctx) (← IO.FS.readBinFile (ctx.withExtension "footer")) (← readWire ctx) out
     return 0
+  | ["dump-tx", ctxPath, tx, out] => do
+    let ctx : System.FilePath := ctxPath
+    let some k := tx.toNat? | throw (IO.userError s!"not a transaction index: {tx}")
+    TraceStatsRun.dumpTx (← IO.FS.readBinFile ctx) (← IO.FS.readBinFile (ctx.withExtension "footer")) (← readWire ctx) k out
+    return 0
   | "mainnet" :: rest => runMainnet rest
   | ["mainnet-chain", dir] => do
     -- Consecutive dumped blocks, each on the model's own state after the

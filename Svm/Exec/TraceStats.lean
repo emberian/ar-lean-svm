@@ -637,4 +637,138 @@ def Obs.start (cfg : MemCfg) (s : VmState) : Obs :=
       { st with depth := st.depth - 1, runs := st.runs.push run, segs, paths }
     return out
 
+
+/-! ## Run dumps
+
+`svm-test dump-tx` turns `dumpRef.on` on for one transaction. Every run of the
+interpreter it makes is then taken by `Svm.Exec.runPreparedFuelDumped` instead
+of the statistics loop: the run's entry machine, each syscall with the bytes of
+VM memory the handler changed, and its exit are kept here and written by
+`Svm.Harness.TraceStatsRun.dumpTx`. -/
+
+/-- A byte range of VM memory a syscall handler left changed: its virtual
+address and its new bytes. -/
+abbrev Change := UInt64 × ByteArray
+
+structure SysEvent where
+  key : UInt32
+  pc : Nat
+  /-- r1 to r5 when the handler was called. -/
+  args : Array UInt64
+  cuBefore : Nat
+  cuAfter : Nat
+  r0 : UInt64
+  /-- 0 the handler returned, 1 it stopped the run with an error. -/
+  status : Nat
+  changes : Array Change
+  /-- Sizes of the input regions after the handler (a CPI may resize them). -/
+  regionSizes : Array Nat
+
+structure DumpRun where
+  depth : Nat
+  /-- Index of the run that invoked this one, if any, and how many syscalls
+  that run had completed when it did (this run is the callee of its next). -/
+  parent : Option (Nat × Nat)
+  version : Nat
+  entryPc : Nat
+  textOff : Nat
+  /-- Hash of the program's text words, to find its ELF afterwards. -/
+  textHash : UInt64
+  textWords : Nat
+  regs : Array UInt64
+  cu : Nat
+  heapSize : Nat
+  stackSize : Nat
+  input : Array InputRegion
+  sys : Array SysEvent := #[]
+  /-- 0 exit, 1 fault, 2 syscall error, 3 out of fuel; `none` while running. -/
+  status : Option Nat := none
+  steps : Nat := 0
+  r0 : UInt64 := 0
+  cuLeft : Nat := 0
+  /-- The input regions when the run ended (the writer keeps the writable ones). -/
+  final : Array InputRegion := #[]
+
+instance : Inhabited DumpRun :=
+  ⟨{ depth := 0, parent := none, version := 0, entryPc := 0, textOff := 0, textHash := 0,
+     textWords := 0, regs := #[], cu := 0, heapSize := 0, stackSize := 0, input := #[] }⟩
+
+structure DumpState where
+  on : Bool := false
+  runs : Array DumpRun := #[]
+  /-- Indices of the runs entered and not yet left, innermost first. -/
+  open_ : List Nat := []
+
+instance : Inhabited DumpState := ⟨{}⟩
+
+initialize dumpRef : IO.Ref DumpState ← IO.mkRef {}
+
+def textHash (p : Program) : UInt64 :=
+  p.text.foldl (fun h w => mix h w) (mix 0xcbf29ce484222325 p.text.size.toUInt64)
+
+/-- Ranges where `b` differs from `a` (bytes past the end of `a` count as
+changed), at virtual address `base`. -/
+def diffRanges (a b : ByteArray) (base : UInt64) : Array Change := Id.run do
+  let mut out : Array Change := #[]
+  let mut i := 0
+  while i < b.size do
+    if i < a.size && a.get! i == b.get! i then
+      i := i + 1
+    else
+      let start := i
+      while i < b.size && !(i < a.size && a.get! i == b.get! i) do
+        i := i + 1
+      out := out.push (base + start.toUInt64, b.extract start i)
+  return out
+
+def memChanges (a b : Memory) : Array Change := Id.run do
+  let mut out := diffRanges a.stack b.stack stackRegionStart
+  out := out ++ diffRanges a.heap b.heap 0x300000000
+  for h : j in [0:b.input.size] do
+    let r := b.input[j]
+    let old := (a.input[j]?.map (·.data)).getD ByteArray.empty
+    out := out ++ diffRanges old r.data (inputRegionStart + r.vaddrOffset.toUInt64)
+  return out
+
+/-- Enter a run while dumping: its index, or `none` when not dumping. -/
+@[never_extract, noinline] unsafe def dumpEnter (p : Program) (s : VmState) : Option Nat :=
+  unsafeBaseIO do
+    if s.cu == 0 then return none
+    dumpRef.modifyGet fun st =>
+      if !st.on then (none, st)
+      else
+        let id := st.runs.size
+        let parent := st.open_.head?.map fun q => (q, (st.runs[q]!).sys.size)
+        let run : DumpRun :=
+          { depth := st.open_.length, parent, version := p.version.toNat, entryPc := s.pc,
+            textOff := p.textOff, textHash := textHash p, textWords := p.text.size,
+            regs := s.reg.toArray, cu := s.cu, heapSize := s.mem.heap.size,
+            stackSize := s.mem.stack.size, input := s.mem.input }
+        (some id, { st with runs := st.runs.push run, open_ := id :: st.open_ })
+
+/-- Record a syscall of run `id`: `before` as the handler got it, `after` as
+the loop continues with it. Returns `after`. -/
+@[never_extract, noinline] unsafe def dumpSyscall (id : Nat) (key : UInt32) (before after : VmState)
+    (status : Nat) : VmState :=
+  unsafeBaseIO do
+    let ev : SysEvent :=
+      { key, pc := before.pc, args := (List.range 5).toArray.map fun i => before.reg[i + 1]!
+        cuBefore := before.cu, cuAfter := after.cu, r0 := after.reg[0]!, status
+        changes := memChanges before.mem after.mem
+        regionSizes := after.mem.input.map (·.data.size) }
+    dumpRef.modify fun st => { st with runs := st.runs.modify id fun r => { r with sys := r.sys.push ev } }
+    return after
+
+/-- Leave run `id` with `status` and its last machine `s`; returns `out`. -/
+@[never_extract, noinline] unsafe def dumpLeave {α : Type} (id status steps : Nat) (s : VmState)
+    (out : α) : α :=
+  unsafeBaseIO do
+    dumpRef.modify fun st =>
+      { st with
+        runs := st.runs.modify id fun r =>
+          { r with status := some status, steps, r0 := s.reg[0]!, cuLeft := s.cu,
+                   final := s.mem.input }
+        open_ := st.open_.drop 1 }
+    return out
+
 end Svm.TraceStats
