@@ -219,6 +219,17 @@ def main (args : List String) : IO UInt32 := do
         n := n + 1
     IO.println s!"{n} post-states"
     return 0
+  | ["bankchange", src, dst] => do
+    -- The account changes of the block fixtures in `src` (`BlockTest.bankChange`).
+    IO.FS.createDirAll dst
+    let mut n := 0
+    let files ← fixFiles src
+    for f in files, r in ← parMapFiles files BlockTest.bankChange do
+      if let .ok d := r then
+        IO.FS.writeBinFile (System.FilePath.mk dst / (f.fileName.getD "x" ++ ".bank")) d
+        n := n + 1
+    IO.println s!"{n} banks"
+    return 0
   | ["chain", blocks, chains] => do
     -- Replay a runtime fixture and the child fixture from `gen_chain.py`.
     let mut total := 0
