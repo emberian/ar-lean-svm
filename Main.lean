@@ -118,7 +118,7 @@ def runMainnet (args : List String) : IO UInt32 := do
   IO.println s!"{label}: {files.size} blocks, {failed} mismatches, {skipped} skipped{copies}"
   return if failed == 0 && skipped == 0 && files.size > 0 then 0 else 1
 
-def main (args : List String) : IO UInt32 := do
+def command (args : List String) : IO UInt32 := do
   match args with
   | ["instr", dir] => runInstr dir
   | ["vmdiff", cases, expected] => runVmDiff cases expected
@@ -158,6 +158,10 @@ def main (args : List String) : IO UInt32 := do
     let bytes ← IO.ofExcept (SignedDump.recover (← IO.FS.readBinFile ctx))
     IO.FS.writeBinFile dst bytes
     IO.println s!"recovered signature-checked packets to {dst}"
+    return 0
+  | ["trace-stats", ctxPath, out] => do
+    let ctx : System.FilePath := ctxPath
+    TraceStatsRun.run (← IO.FS.readBinFile ctx) (← IO.FS.readBinFile (ctx.withExtension "footer")) (← readWire ctx) out
     return 0
   | "mainnet" :: rest => runMainnet rest
   | ["mainnet-chain", dir] => do
@@ -252,3 +256,15 @@ def main (args : List String) : IO UInt32 := do
     let t ← runDir "vm_serialization" dir SerializeTest.check
     return if t.failed == 0 && t.total > 0 then 0 else 1
   | _ => IO.eprintln usage; return 2
+
+/-- With `SVM_TRACE_STATS=<dir>` every command also writes the trace
+statistics of the runs it made (`Svm.TraceStats`); run it with
+`LEAN_NUM_THREADS=1` so that runs do not interleave. -/
+def main (args : List String) : IO UInt32 := do
+  match ← IO.getEnv "SVM_TRACE_STATS" with
+  | none => command args
+  | some out =>
+    Svm.TraceStats.state.modify fun st => { st with on := true, auto := true }
+    let rc ← command args
+    TraceStatsRun.dump out
+    return rc

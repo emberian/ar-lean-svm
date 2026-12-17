@@ -1,5 +1,6 @@
 import Svm.Spec.Sbpf.Vm
 import Svm.Exec.Memory
+import Svm.Exec.TraceStats
 
 /-! The executable step returns the original machine on a fault so the
 nonfaulting path can hand its only reference to the next register or memory
@@ -185,11 +186,11 @@ def Decoded.prepare (p : Program) : Decoded p :=
 stays alive during the handler and every buffer the handler writes is
 copied; here the units are read first and the state is handed over (the
 handler's writes then go in place, see `Sys.writeBytesFast`). -/
-def runPreparedFuel {σ : Type} (p : Program) (d : Decoded p) (h : SyscallHandler σ) : Nat → VmState → σ → Outcome σ
+def runPreparedFuelCore {σ : Type} (p : Program) (d : Decoded p) (h : SyscallHandler σ) : Nat → VmState → σ → Outcome σ
   | 0, s, env => .fault .exceededMaxInstructions { s with cu := 0 } env
   | fuel + 1, s, env =>
     match stepPrepared p (fun pc => d.words.get[pc]?) s with
-    | .next s' => runPreparedFuel p d h fuel s' env
+    | .next s' => runPreparedFuelCore p d h fuel s' env
     | .exit s' => .exit s' env
     | .fault f s' => .fault f s' env
     | .syscall key s' =>
@@ -197,19 +198,67 @@ def runPreparedFuel {σ : Type} (p : Program) (d : Decoded p) (h : SyscallHandle
       let ⟨status, s'', env'⟩ := h key s' env
       let vm := { s'' with cu := min s''.cu cu }
       match status with
-      | .ok () => runPreparedFuel p d h fuel vm env'
+      | .ok () => runPreparedFuelCore p d h fuel vm env'
       | .error e => ⟨.error e, vm, env'⟩
 
-theorem runPreparedFuel_eq {σ} (p : Program) (d : Decoded p) (h : SyscallHandler σ) (fuel : Nat) :
-    runFuel p h fuel = runPreparedFuel p d h fuel := by
+theorem runPreparedFuelCore_eq {σ} (p : Program) (d : Decoded p) (h : SyscallHandler σ) (fuel : Nat) :
+    runFuel p h fuel = runPreparedFuelCore p d h fuel := by
   induction fuel with
   | zero => rfl
   | succ fuel ih =>
     funext s env
-    rw [runFuel, runPreparedFuel, stepPrepared_eq p (fun pc => d.words.get[pc]?)
+    rw [runFuel, runPreparedFuelCore, stepPrepared_eq p (fun pc => d.words.get[pc]?)
       (fun pc => by simp [d.correct, fetchWord]) s]
     simp only [ih]
     cases stepPrepared p (fun pc => d.words.get[pc]?) s <;> first | rfl | (split <;> simp_all)
+
+/-- The loop of `runPreparedFuelCore` that also keeps the statistics of
+`Svm.TraceStats` for the run. It returns what the plain loop returns. -/
+unsafe def runPreparedFuelObserved {σ : Type} (p : Program) (d : Decoded p) (h : SyscallHandler σ)
+    (fuel : Nat) (s : VmState) (env : σ) : Outcome σ :=
+  match TraceStats.enter s with
+  | none => runPreparedFuelCore p d h fuel s env
+  | some depth =>
+    let prog := TraceStats.programPrefix p s.mem
+    let rec go (fuel : Nat) (s : VmState) (env : σ) (o : TraceStats.Obs) (fp : TraceStats.FP) :
+        Outcome σ :=
+      match fuel with
+      | 0 => TraceStats.leave prog depth 3 o fp (.fault .exceededMaxInstructions { s with cu := 0 } env)
+      | fuel + 1 =>
+        let (o, fp) :=
+          if s.cu == 0 then (o, fp)
+          else
+            match d.words.get[s.pc]? with
+            | some (some i) =>
+              let start := if o.cur.len == 0 then s.pc else o.cur.start
+              let len := o.cur.len + 1
+              (TraceStats.observe p s i o,
+                if TraceStats.isTransfer i then fp.step p i start len else fp)
+            | _ => (o, fp)
+        match stepPrepared p (fun pc => d.words.get[pc]?) s with
+        | .next s' => go fuel s' env o fp
+        | .exit s' => TraceStats.leave prog depth 0 o fp (.exit s' env)
+        | .fault f s' => TraceStats.leave prog depth 1 o fp (.fault f s' env)
+        | .syscall key s' =>
+          let cu := s'.cu
+          let ⟨status, s'', env'⟩ := h key s' env
+          let vm := { s'' with cu := min s''.cu cu }
+          let o := o.syscall key (cu - vm.cu)
+          match status with
+          | .ok () => go fuel vm env' o fp
+          | .error e => TraceStats.leave prog depth 2 o fp ⟨.error e, vm, env'⟩
+    go fuel s env (TraceStats.Obs.start s) {}
+
+/-- The loop the executable runs: `runPreparedFuelCore`, observed while
+`Svm.TraceStats.state` is on. -/
+@[implemented_by runPreparedFuelObserved]
+def runPreparedFuel {σ : Type} (p : Program) (d : Decoded p) (h : SyscallHandler σ) (fuel : Nat)
+    (s : VmState) (env : σ) : Outcome σ :=
+  runPreparedFuelCore p d h fuel s env
+
+theorem runPreparedFuel_eq {σ} (p : Program) (d : Decoded p) (h : SyscallHandler σ) (fuel : Nat) :
+    runFuel p h fuel = runPreparedFuel p d h fuel :=
+  runPreparedFuelCore_eq p d h fuel
 
 def runFuelFast {σ} (p : Program) (h : SyscallHandler σ) := runPreparedFuel p (.prepare p) h
 

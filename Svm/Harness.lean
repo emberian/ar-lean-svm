@@ -12,3 +12,4 @@ import Svm.Harness.TxnTest
 import Svm.Harness.BlockTest
 import Svm.Harness.MainnetBlock
 import Svm.Harness.Bench
+import Svm.Harness.TraceStatsRun
