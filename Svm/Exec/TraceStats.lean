@@ -97,6 +97,9 @@ structure Seg where
   /-- Transactions in which the segment ran. -/
   txs : Nat := 0
   lastTx : Nat := 0
+  /-- Block (the run's transaction number divided by 1,000,000) in which the
+  segment first ran. -/
+  first : Nat := 0
 
 /-- One run of the interpreter: a program invoked by a transaction or by
 another program. -/
@@ -128,6 +131,11 @@ structure State where
   /-- Per program, entry pc and path hash of a function activation: how often
   that path ran, its own instructions (callees excluded), transactions. -/
   paths : Std.HashMap (UInt64 × Nat × UInt64) (Nat × Nat × Nat × Nat) := {}
+  /-- Block in which each function path first ran. -/
+  pathFirst : Std.HashMap (UInt64 × Nat × UInt64) Nat := {}
+  /-- Per block: instructions executed, those in segments that ran in an
+  earlier block, those in function paths that ran in an earlier block. -/
+  reuse : Std.HashMap Nat (Nat × Nat × Nat) := {}
 
 instance : Inhabited State := ⟨{}⟩
 
@@ -624,17 +632,30 @@ def Obs.start (cfg : MemCfg) (s : VmState) : Obs :=
         { tx := st.tx, depth, prog, steps := o.steps, cnt
           sys := o.sys.toArray.map fun (k, c, u) => (k, c, u), segs := segMap.size, status
           path := fp.path }
-      let paths := done.fold (init := st.paths) fun acc (entry, h) (c, n) =>
-        acc.alter (prog, entry, h) fun
-          | none => some (c, n, 1, st.tx)
-          | some (c', n', txs, last) => some (c' + c, n', if last == st.tx then txs else txs + 1, st.tx)
-      let segs := segMap.fold (init := st.segs) fun acc pc g =>
-        acc.alter (prog, pc) fun
-          | none => some { g with txs := 1, lastTx := st.tx }
+      let blk := st.tx / 1000000
+      let (paths, pathFirst, pathOld) :=
+        done.fold (init := (st.paths, st.pathFirst, 0)) fun (acc, first, old) (entry, h) (c, n) =>
+          let key := (prog, entry, h)
+          let acc := acc.alter key fun
+            | none => some (c, n, 1, st.tx)
+            | some (c', n', txs, last) => some (c' + c, n', if last == st.tx then txs else txs + 1, st.tx)
+          match first[key]? with
+          | none => (acc, first.insert key blk, old)
+          | some f => (acc, first, if f < blk then old + c * n else old)
+      let (segs, segOld, total) :=
+        segMap.fold (init := (st.segs, 0, 0)) fun (acc, old, total) pc g =>
+          let ins := g.count * g.len
+          match acc[(prog, pc)]? with
+          | none => (acc.insert (prog, pc) { g with txs := 1, lastTx := st.tx, first := blk }, old, total + ins)
           | some h =>
-            some { h with count := h.count + g.count, len := max h.len g.len
-                          txs := if h.lastTx == st.tx then h.txs else h.txs + 1, lastTx := st.tx }
-      { st with depth := st.depth - 1, runs := st.runs.push run, segs, paths }
+            (acc.insert (prog, pc)
+              { h with count := h.count + g.count, len := max h.len g.len
+                       txs := if h.lastTx == st.tx then h.txs else h.txs + 1, lastTx := st.tx },
+              if h.first < blk then old + ins else old, total + ins)
+      let reuse := st.reuse.alter blk fun
+        | none => some (total, segOld, pathOld)
+        | some (t, sg, pa) => some (t + total, sg + segOld, pa + pathOld)
+      { st with depth := st.depth - 1, runs := st.runs.push run, segs, paths, pathFirst, reuse }
     return out
 
 

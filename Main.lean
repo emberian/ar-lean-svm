@@ -185,6 +185,8 @@ def command (args : List String) : IO UInt32 := do
     for n in names do
       let ctx ← IO.FS.readBinFile (dir ++ "/" ++ n)
       let side ← IO.FS.readBinFile (dir ++ "/" ++ (dropEnd n ".blockctx".length) ++ ".footer")
+      -- Trace statistics number a chain's runs by block: block index times 1,000,000.
+      Svm.TraceStats.state.modify fun st => { st with tx := (done + 1) * 1000000 }
       match MainnetBlock.chainStepCarrying history chain ctx side (← readWire (dir ++ "/" ++ n)) with
       | .error e => IO.eprintln s!"stop at {n}: {e}"; break
       | .ok (st, next) =>

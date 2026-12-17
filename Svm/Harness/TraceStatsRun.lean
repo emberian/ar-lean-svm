@@ -59,6 +59,11 @@ def dump (out : System.FilePath) : IO Unit := do
   IO.FS.writeFile (out / "paths.tsv")
     ("\n".intercalate (tab ["prog", "entry", "path", "count", "own_len", "txs"] :: pathRows.toList)
       ++ "\n")
+  let reuseRows := (st.reuse.toArray.qsort fun a b => a.1 < b.1).map fun (blk, t, sg, pa) =>
+    tab [toString blk, toString t, toString sg, toString pa]
+  IO.FS.writeFile (out / "reuse.tsv")
+    ("\n".intercalate (tab ["block", "instructions", "in_earlier_segments", "in_earlier_function_paths"]
+      :: reuseRows.toList) ++ "\n")
   IO.FS.writeFile (out / "syscalls.tsv")
     ("\n".intercalate (syscallNames.map fun n => tab [hex (symbolKey n).toNat 8, n]) ++ "\n")
 
