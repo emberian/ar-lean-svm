@@ -73,6 +73,8 @@ def kCopyBytes := 60
 def kCopyDepBytes := 61
 def kJccEq := 62
 def kShape := 63
+def kRegions := 64
+def kInputBytes := 65
 
 def classNames : Array String :=
   #["addsub", "andor", "xor", "mov", "shift_imm", "shift_reg", "mul", "div", "neg", "const",
@@ -562,7 +564,8 @@ def shapeAligned (input : Array InputRegion) : Option (Array (Nat × Nat)) := do
     else o := o + 8
   let ixLen ← vget64 input o
   out := out.push (o, 8)
-  if o + 8 + ixLen + 32 == vend input then pure out else failure
+  -- A tail may follow the program id (padding and record addresses).
+  if o + 8 + ixLen + 32 ≤ vend input then pure out else failure
 
 /-- The same for the unaligned layout of the deprecated loader. -/
 def shapeUnaligned (input : Array InputRegion) : Option (Array (Nat × Nat)) := do
@@ -582,7 +585,8 @@ def shapeUnaligned (input : Array InputRegion) : Option (Array (Nat × Nat)) := 
       o := o + 1
   let ixLen ← vget64 input o
   out := out.push (o, 8)
-  if o + 8 + ixLen + 32 == vend input then pure out else failure
+  -- A tail may follow the program id (padding and record addresses).
+  if o + 8 + ixLen + 32 ≤ vend input then pure out else failure
 
 /-- The shadow at the start of a run: every input byte depends on the input
 except the bytes that fix the layout, when the layout is recognised. -/
@@ -590,6 +594,7 @@ def Obs.start (cfg : MemCfg) (s : VmState) : Obs :=
   let sh : Shadow := ⟨Bytes.zeros s.mem.stack.size, Bytes.zeros s.mem.heap.size,
     s.mem.input.map fun r => Bytes.zeros r.data.size⟩
   let cnt := Array.replicate nCounters 0
+  let cnt := bump (bump cnt kRegions s.mem.input.size) kInputBytes (vend s.mem.input)
   let (sh, cnt) :=
     match (shapeAligned s.mem.input).orElse fun _ => shapeUnaligned s.mem.input with
     | none => (sh, cnt)
