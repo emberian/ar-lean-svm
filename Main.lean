@@ -165,8 +165,12 @@ def command (args : List String) : IO UInt32 := do
     return 0
   | ["dump-tx", ctxPath, tx, out] => do
     let ctx : System.FilePath := ctxPath
-    let some k := tx.toNat? | throw (IO.userError s!"not a transaction index: {tx}")
-    TraceStatsRun.dumpTx (← IO.FS.readBinFile ctx) (← IO.FS.readBinFile (ctx.withExtension "footer")) (← readWire ctx) k out
+    let range : Option (Nat × Nat) := match tx.splitOn "-" with
+      | [a] => a.toNat?.map fun k => (k, k)
+      | [a, b] => do pure ((← a.toNat?), (← b.toNat?))
+      | _ => none
+    let some (first, last) := range | throw (IO.userError s!"not a transaction index or range: {tx}")
+    TraceStatsRun.dumpTx (← IO.FS.readBinFile ctx) (← IO.FS.readBinFile (ctx.withExtension "footer")) (← readWire ctx) first last out
     return 0
   | "mainnet" :: rest => runMainnet rest
   | ["mainnet-chain", dir] => do

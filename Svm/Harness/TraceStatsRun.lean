@@ -107,10 +107,11 @@ def run (ctx side wire : ByteArray) (out : System.FilePath) : IO Unit := do
 
 /-! ## `svm-test dump-tx`
 
-`svm-test dump-tx <block.blockctx> <tx index> <out-dir>` replays the block up
-to and including the transaction, dumping every run of the interpreter that
-transaction makes into `run-<i>.bin` (in the order the runs were entered) and
-listing them in `runs.tsv`.
+`svm-test dump-tx <block.blockctx> <tx>[-<last>] <out-dir>` replays the block up
+to and including the last transaction, dumping every run of the interpreter each
+transaction in the range makes into `<out-dir>/tx<k>/run-<i>.bin` (in the order the
+runs were entered), listing them in `tx<k>/runs.tsv` and the transactions in
+`txns.tsv`.
 
 A run file is a sequence of little-endian `u64` fields and byte strings (a
 `u64` length, then the bytes), in this order:
@@ -204,10 +205,9 @@ def nameOf (key : UInt32) : String :=
   (syscallNames.find? fun n => symbolKey n == key).getD (hex key.toNat 8)
 
 /-- Write the dump of transaction `tx`'s runs to `out`. -/
-def writeDump (out : System.FilePath) (tx : Nat) (cache : Exec.ProgramCache) : IO Unit := do
+def writeDump (out : System.FilePath) (tx : Nat) (elfs : Std.HashMap UInt64 ByteArray) : IO Unit := do
   IO.FS.createDirAll out
   let st ← dumpRef.get
-  let elfs := elfByText cache
   let mut callees : Std.HashMap (Nat × Nat) Nat := {}
   for h : q in [0:st.runs.size] do
     if let some (p, j) := st.runs[q].parent then callees := callees.insert (p, j) q
@@ -230,8 +230,9 @@ def writeDump (out : System.FilePath) (tx : Nat) (cache : Exec.ProgramCache) : I
        toString elf.size, ",".intercalate (sys.toList.map fun (k, c) => s!"{nameOf k}:{c}")]
   IO.FS.writeFile (out / "runs.tsv") ("\n".intercalate rows.toList ++ "\n")
 
-/-- Replay the block up to transaction `target`, dumping that one's runs. -/
-def dumpTx (ctx side wire : ByteArray) (target : Nat) (out : System.FilePath) : IO Unit := do
+/-- Replay the block up to transaction `last`, dumping the runs of transactions `first`
+to `last` into `<out>/tx<k>/`, and list them in `<out>/txns.tsv`. -/
+def dumpTx (ctx side wire : ByteArray) (first last : Nat) (out : System.FilePath) : IO Unit := do
   let some input := Pb.decode ctx | throw (IO.userError "undecodable block context")
   let some msgs := input.subs 1 | throw (IO.userError "bad transactions")
   let txns ← IO.ofExcept (SignedDump.admit wire msgs)
@@ -241,27 +242,35 @@ def dumpTx (ctx side wire : ByteArray) (target : Nat) (out : System.FilePath) : 
     let setup ← MainnetBlock.withBls s (capture.withTxns (← capture.replayBank) txns)
     pure (setup, s)
   let (setup, _) ← IO.ofExcept parsed
-  if target ≥ setup.txns.size then
+  if last ≥ setup.txns.size || first > last then
     throw (IO.userError s!"the block has {setup.txns.size} transactions")
   let prepared := setup.bank.prepareBlock.map fun b => (b, setup.programs.forFeatures b.features)
   let (prepared, cache) ← IO.ofExcept (prepared.mapError BlockTest.blockError)
   let mut b := prepared
   let mut sysvars := Exec.SysvarMemo.empty
+  let elfs := elfByText cache
+  let mut rows := #[tab ["tx", "sig", "ok", "cu", "runs"]]
   let mut i := 0
   for tx in setup.txns, sig in setup.sigs do
-    if i > target then break
+    if i > last then break
     let k := i
-    if k == target then dumpRef.set { on := true }
+    let inRange := first ≤ k && k ≤ last
+    if inRange then dumpRef.set { on := true }
     sysvars := sysvars.refresh b
     let bank := Exec.bankWith b sysvars.cache
     let r ← IO.lazyPure fun _ => Exec.executeTxn cache bank tx
     dumpRef.modify fun st => { st with on := false }
     let r ← IO.ofExcept (r.mapError fun g => BlockTest.blockError (.gap g))
     b := ← IO.ofExcept ((b.commit tx r).mapError (BlockTest.blockError ∘ Halt.failed))
-    if k == target then
-      writeDump out k cache
+    if inRange then
+      writeDump (out / s!"tx{k}") k elfs
       let st ← dumpRef.get
-      IO.println s!"tx {k} ({Bench.hexPrefix sig}): {Bench.stageName r.stage}, ok {r.error.isNone}, {r.unitLimit - r.computeUnitsLeft} units, {st.runs.size} runs dumped to {out}"
+      rows := rows.push <| tab [toString k, Bench.hexPrefix sig, toString r.error.isNone,
+        toString (r.unitLimit - r.computeUnitsLeft), toString st.runs.size]
+      dumpRef.set {}
     i := i + 1
+  IO.FS.createDirAll out
+  IO.FS.writeFile (out / "txns.tsv") ("\n".intercalate rows.toList ++ "\n")
+  IO.println s!"transactions {first} to {last}: {rows.size - 1} dumped to {out}"
 
 end Svm.Harness.TraceStatsRun
