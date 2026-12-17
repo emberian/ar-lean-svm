@@ -675,6 +675,8 @@ structure DumpRun where
   /-- Hash of the program's text words, to find its ELF afterwards. -/
   textHash : UInt64
   textWords : Nat
+  /-- Feature `virtual_address_space_adjustments` as the program runs (no stack frame gaps). -/
+  vasAdjust : Bool
   regs : Array UInt64
   cu : Nat
   heapSize : Nat
@@ -691,7 +693,7 @@ structure DumpRun where
 
 instance : Inhabited DumpRun :=
   ⟨{ depth := 0, parent := none, version := 0, entryPc := 0, textOff := 0, textHash := 0,
-     textWords := 0, regs := #[], cu := 0, heapSize := 0, stackSize := 0, input := #[] }⟩
+     textWords := 0, vasAdjust := false, regs := #[], cu := 0, heapSize := 0, stackSize := 0, input := #[] }⟩
 
 structure DumpState where
   on : Bool := false
@@ -741,7 +743,7 @@ def memChanges (a b : Memory) : Array Change := Id.run do
         let parent := st.open_.head?.map fun q => (q, (st.runs[q]!).sys.size)
         let run : DumpRun :=
           { depth := st.open_.length, parent, version := p.version.toNat, entryPc := s.pc,
-            textOff := p.textOff, textHash := textHash p, textWords := p.text.size,
+            textOff := p.textOff, textHash := textHash p, textWords := p.text.size, vasAdjust := p.vasAdjust,
             regs := s.reg.toArray, cu := s.cu, heapSize := s.mem.heap.size,
             stackSize := s.mem.stack.size, input := s.mem.input }
         (some id, { st with runs := st.runs.push run, open_ := id :: st.open_ })

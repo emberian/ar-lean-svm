@@ -115,11 +115,12 @@ listing them in `runs.tsv`.
 A run file is a sequence of little-endian `u64` fields and byte strings (a
 `u64` length, then the bytes), in this order:
 
-* `SVMRUN01` (eight bytes); run index, depth, parent run and the index of the
+* `SVMRUN02` (eight bytes); run index, depth, parent run and the index of the
   parent's syscall that invoked it (both `2^64 - 1` for a top-level run),
   transaction index;
 * the program: sBPF version, entry pc, text offset, hash of the text words,
-  number of text words, the ELF as the loader takes it (empty when the block's
+  number of text words, 1 when feature `virtual_address_space_adjustments` is on (then
+  sBPF v0 has no stack frame gaps), the ELF as the loader takes it (empty when the block's
   program cache holds no program with that text);
 * the entry machine: 16 registers, compute units, heap size, stack size, the
   input regions (count; each: address offset, reserved size, writable 0/1,
@@ -128,6 +129,8 @@ A run file is a sequence of little-endian `u64` fields and byte strings (a
   after, status 0 returned / 1 error, callee run or `2^64 - 1`, the changed
   ranges of VM memory (count; each: virtual address, new bytes), the input
   region sizes after (count; each size));
+  a changed range of the stack or heap is at the region's start plus the offset in its
+  bytes (the stack's frames packed, without the gaps of its address space);
 * the exit: status (0 exit, 1 fault, 2 syscall error, 3 out of fuel), steps,
   r0, compute units left, the writable input regions as they ended (count;
   each: region index, bytes).
@@ -160,13 +163,13 @@ def elfByText (cache : Exec.ProgramCache) : Std.HashMap UInt64 ByteArray := Id.r
 
 def encodeRun (tx id : Nat) (r : DumpRun) (callees : Std.HashMap (Nat × Nat) Nat)
     (elf : ByteArray) : ByteArray := Id.run do
-  let mut b := "SVMRUN01".toUTF8
+  let mut b := "SVMRUN02".toUTF8
   b := putU64 b id
   b := putU64 b r.depth
   let (pr, ps) := r.parent.getD (none64, none64)
   b := putU64 (putU64 b pr) ps
   b := putU64 b tx
-  for x in [r.version, r.entryPc, r.textOff, r.textHash.toNat, r.textWords] do
+  for x in [r.version, r.entryPc, r.textOff, r.textHash.toNat, r.textWords, if r.vasAdjust then 1 else 0] do
     b := putU64 b x
   b := putBytes b elf
   b := putU64 b r.regs.size
